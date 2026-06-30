@@ -1,0 +1,40 @@
+{
+  "models": [
+    {
+      "name": "sam_vit_b",
+      "path": "models/sam/sam_vit_b_01ec64.pth",
+      "source": "C:/path/to/original/sam_vit_b_01ec64.pth",
+      "note": "SAM ViT-B checkpoint for segment-anything predictor."
+    },
+    {
+      "name": "dinov3_vit_small",
+      "path": "models/dinov3/vit_small_patch16_dinov3.lvd1689m/model.safetensors",
+      "source": "C:/path/to/original/model.safetensors",
+      "note": "timm DINOv3 ViT-S/16 local safetensors weight."
+    },
+    {
+      "name": "clip_sd_v15",
+      "path": "models/clip/stable-diffusion-v1-5/text_encoder",
+      "source": "C:/path/to/stable-diffusion-v1-5/text_encoder",
+      "note": "Local Transformers CLIPTextModel. Keep tokenizer at models/clip/stable-diffusion-v1-5/tokenizer."
+    },
+    {
+      "name": "open_clip_vit_b32_openai",
+      "path": "models/clip/open_clip_vit_b32_openai/open_clip_model.safetensors",
+      "source": "C:/path/to/open_clip_model.safetensors",
+      "note": "OpenCLIP ViT-B-32 OpenAI pretrained checkpoint."
+    },
+    {
+      "name": "open_clip_vit_b32_laion2b",
+      "path": "models/clip/open_clip_vit_b32_laion2b/open_clip_model.safetensors",
+      "source": "laion/CLIP-ViT-B-32-laion2B-s34B-b79K",
+      "note": "OpenCLIP ViT-B-32 LAION2B s34B b79K checkpoint."
+    },
+    {
+      "name": "qwen2_5_7b_instruct",
+      "path": "models/qwen/Qwen2.5-7B-Instruct",
+      "source": "C:/path/to/Qwen2.5-7B-Instruct",
+      "note": "Local Qwen2.5-7B-Instruct directory for zero-shot or fine-tuned scheduler inference."
+    }
+  ]
+}

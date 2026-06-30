@@ -1,0 +1,11 @@
+{
+  "trajectory_dir": "C:\\Users\\10084\\Desktop\\skill-guard_xin\\instruction_focus_sam\\outputs\\mixed_two_round_full_2026-06-10",
+  "out_dir": "C:\\Users\\10084\\Desktop\\skill-guard_xin\\instruction_focus_sam\\outputs\\qwen_two_round_sft_full_2026-06-12",
+  "round1_example_count": 2500,
+  "round2_example_count": 7500,
+  "splits": {
+    "train": 8000,
+    "val": 1000,
+    "test": 1000
+  }
+}

@@ -1,0 +1,176 @@
+[
+  {
+    "type": "heading",
+    "level": 1,
+    "text": "1. 项目目标"
+  },
+  {
+    "type": "paragraph",
+    "text": "本项目面向“文本指令驱动的图像分割”任务，目标是在不修改 SAM 主体结构的前提下，构建一条轻量、可训练、逻辑清晰的分割流程。系统输入为一张图像和一条文本指令，输出为符合指令语义的目标分割结果。"
+  },
+  {
+    "type": "paragraph",
+    "text": "整体方法由两部分组成：一是文本-图像对齐前端，使用 CLIP 编码文本语义、使用 DINOv3 提取图像 dense features，并生成文本驱动的 focus map；二是技能调度后端，基于 focus map 的统计与语义特征，在 point、box、point_box 三种 prompt skill 中进行调度，并驱动 SAM 输出最终 mask。"
+  },
+  {
+    "type": "paragraph",
+    "text": "当前项目强调三点：focus map 必须具备真实可分性；manager 必须是可训练调度器而不是纯规则系统；整体实现应尽量保持工程简洁，便于实验扩展与论文撰写。"
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "text": "2. 当前方法逻辑"
+  },
+  {
+    "type": "paragraph",
+    "text": "当前系统主链路为：文本指令 -> CLIP -> projector -> DINOv3 dense features -> focus map -> manager -> point/box/point_box -> SAM。"
+  },
+  {
+    "type": "paragraph",
+    "text": "具体流程如下。第一步，对输入文本指令进行 CLIP 编码，得到文本嵌入。第二步，对输入图像进行 DINOv3 dense feature 提取，得到空间对齐的语义特征图。第三步，通过训练得到的 projector 将文本特征投影到 DINO 特征空间。第四步，计算投影文本向量与 DINO dense features 的相似度，生成归一化的 focus map。"
+  },
+  {
+    "type": "paragraph",
+    "text": "第五步，从 focus map 中提取基础统计特征，并进一步提取高响应区域的 DINO 局部语义池化特征，构成 manager 的输入。第六步，manager 在 point、box、point_box 三种 skill 中选择一种。第七步，对应 prompt skill 生成提示并送入 SAM。第八步，SAM 输出最终 mask，并计算 IoU、面积比例等指标进行评估。"
+  },
+  {
+    "type": "paragraph",
+    "text": "从逻辑上看，文本并不是直接参与 manager 决策，而是先影响前端 focus map，再由 focus map 的几何与语义结构间接影响 prompt 调度。"
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "text": "3. 数据、模型与工程状态"
+  },
+  {
+    "type": "paragraph",
+    "text": "当前主要使用 Kvasir-SEG 数据集，项目默认路径为：C:/Users/10084/Desktop/skill-sam-agent/data/kvasir_seg_raw/Kvasir-SEG。当前已确认 images 数量为 1000，masks 数量为 1000，可同名配对样本为 1000。"
+  },
+  {
+    "type": "paragraph",
+    "text": "当前系统已接入真实本地模型权重，包括 SAM ViT-B、DINOv3 ViT-Small、OpenCLIP ViT-B/32，因此当前实验结果均基于真实模型推理，而非 mock 版本。"
+  },
+  {
+    "type": "paragraph",
+    "text": "当前项目核心模块已经可运行，包括前端 projector 训练、Kvasir batch probe、manager 训练与 artifact 保存、mixed feature manager 训练，以及可视化输出与 summary 导出。"
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "text": "4. 前端训练进展"
+  },
+  {
+    "type": "paragraph",
+    "text": "最初的前端仅做简单的前景-背景方向拟合，导致 focus map 整体偏亮、响应区域过宽、生成的 box 往往过大，并进一步引发 SAM 的明显过分割。这使得虽然 prompt skill 可用，但 manager 难以在不稳定的 focus map 上做出高质量调度。"
+  },
+  {
+    "type": "paragraph",
+    "text": "前端训练现已升级为可微优化版本，采用联合损失：L_total = L_align + lambda_sparse * L_sparse + lambda_area * L_area。其中 L_align 保留文本方向与前景响应对齐的主干目标，L_sparse 用于压制大面积背景响应，L_area 用于约束 focus 有效区域的面积接近 GT。"
+  },
+  {
+    "type": "paragraph",
+    "text": "同时，训练中的响应归一化方式已与真实推理阶段的 focus map 归一化对齐，避免训练目标与推理逻辑不一致。当前最优前端训练结果位于 outputs/kvasir_alignment_training/train1000_v2_sparse_area_minmax/training_summary.json。"
+  },
+  {
+    "type": "paragraph",
+    "text": "关键训练指标如下：sample_count = 1000；mean_baseline_focus_value = 0.5397；mean_trained_focus_value = 0.3631；mean_target_area_ratio_on_feature_grid = 0.1539；final_pred_area_ratio = 0.2184。"
+  },
+  {
+    "type": "paragraph",
+    "text": "这些结果表明，经过训练后 focus map 的整体响应被有效压缩，面积显著回落，并更接近真实目标区域。"
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "text": "5. Manager 训练进展"
+  },
+  {
+    "type": "paragraph",
+    "text": "系统最初使用 RuleBasedManager，基于 focus_statistics 中的面积、组件数量和长宽比等简单规则选择动作。该方案工程实现简单，但无法学习新的 focus 分布，因此在前端升级后逐渐暴露出适配不足的问题。"
+  },
+  {
+    "type": "paragraph",
+    "text": "随后引入了轻量的可训练调度器 CentroidManager。其训练标签来自 oracle_action，即对同一张图依次运行 point、box、point_box，以 IoU 最高的动作作为监督标签。第一版 manager 使用的输入仅为基础 focus_statistics，已经验证了“可训练 manager”路线是可行的，但表达能力仍偏弱。"
+  },
+  {
+    "type": "paragraph",
+    "text": "为突破以上瓶颈，当前已加入特征增强，采用“统计特征 + DINO 局部语义特征”的混合表示。当前 manager 输入由 8 维 focus_statistics、16 维 top-k focus cells 的 DINO 局部均值池化压缩特征，以及 16 维 top-k focus cells 的 DINO 局部最大池化压缩特征组成，总维度为 40。"
+  },
+  {
+    "type": "paragraph",
+    "text": "混合特征版 manager 使用样本数为 995，标签分布为：box = 473，point = 289，point_box = 233。其 artifact 位于 outputs/kvasir_manager_training_mixed/centroid_train995_mixed/summary.json。"
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "text": "6. 核心实验结果"
+  },
+  {
+    "type": "paragraph",
+    "text": "当前阶段最关键的对比对象有三个：baseline rule，即原始 focus map + RuleBasedManager；full rule，即全量训练后的 projector + RuleBasedManager；centroid mixed，即全量训练后的 projector + 混合特征增强版 CentroidManager。"
+  },
+  {
+    "type": "paragraph",
+    "text": "关键指标如下。baseline rule：mean_manager_iou = 0.2782，mean_oracle_iou = 0.3742，manager_oracle_match_rate = 0.4000，mean_mask_area_ratio = 0.5824。full rule：mean_manager_iou = 0.4781，mean_oracle_iou = 0.5789，manager_oracle_match_rate = 0.2000，mean_mask_area_ratio = 0.3382。centroid mixed：mean_manager_iou = 0.5416，mean_oracle_iou = 0.5789，manager_oracle_match_rate = 0.4000，mean_mask_area_ratio = 0.2986。"
+  },
+  {
+    "type": "paragraph",
+    "text": "结果说明如下。第一，前端 focus map 训练是有效的，mean_oracle_iou 从 0.3742 提升到 0.5789，表明在更优 focus map 上，prompt skill 的理论上限显著提高。第二，单纯使用 rule manager 已不足以充分利用新的 focus map，虽然 full rule 的 mean_manager_iou 提升到了 0.4781，但 manager_oracle_match_rate 下降到 0.2000，说明规则调度与新 focus 分布之间出现适配偏差。"
+  },
+  {
+    "type": "paragraph",
+    "text": "第三，混合特征增强版 trainable manager 已经实质性突破当前 rule manager。centroid mixed 相比 full rule，mean_manager_iou 提升 0.0635，mean_mask_area_ratio 进一步下降 0.0396，manager_oracle_match_rate 回升到 0.4000。这表明混合特征增强确实提升了动作判别能力，并在更合理的面积控制下实现了更高的最终分割质量。"
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "text": "7. 当前最优系统逻辑"
+  },
+  {
+    "type": "paragraph",
+    "text": "截至目前，当前最优版本的系统逻辑可以概括为：使用 CLIP 文本嵌入表达指令语义；使用训练后的 projector 将文本向量映射到 DINO 空间；使用 DINOv3 dense features 与投影文本向量生成 focus map；从 focus map 中提取基础统计特征与局部 DINO 语义池化特征；使用混合特征版 CentroidManager 在 point、box、point_box 间调度；最后调用对应 prompt skill 驱动 SAM 完成分割。"
+  },
+  {
+    "type": "paragraph",
+    "text": "因此，当前项目已经不再是简单的“CLIP + DINO + SAM 拼接”，而是形成了一条清晰的、可训练的、具备中间决策层的指令分割链路。"
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "text": "8. 当前结论"
+  },
+  {
+    "type": "paragraph",
+    "text": "当前阶段已经得到三个明确结论。第一，稀疏与面积约束驱动的前端对齐训练是必要且有效的，它直接提升了 focus map 质量，并抬高了 prompt 选择的理论上限。第二，纯规则调度器存在明显上限，在前端 focus map 质量提高后，规则 manager 无法稳定适配新的分布。第三，混合特征增强版 trainable manager 已实现阶段性突破，它已经超过当前 rule manager，并证明“文本驱动 focus map + 可训练 skill 调度器 + SAM”这条方法线是成立的。"
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "text": "9. 风险与说明"
+  },
+  {
+    "type": "paragraph",
+    "text": "需要说明的是，当前这组 5 样本观测集主要用于阶段性效果跟踪。由于前端 projector 已采用全量数据训练，这组样本不应再被视为严格意义上的无泄漏测试集，而更适合作为最终落地效果观察窗口。"
+  },
+  {
+    "type": "paragraph",
+    "text": "此外，当前全量 pytest 中仍存在一项环境级残留问题：test_real_sample_visualization.py 在本机 matplotlib 环境下会触发进程级 abort。当前核心方法逻辑与训练评测链路已通过针对性测试与编译检查验证，但这一可视化测试环境问题仍需后续单独清理。"
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "text": "10. 下一步建议"
+  },
+  {
+    "type": "paragraph",
+    "text": "当前最推荐的下一步有两条。第一，在保持混合特征框架不变的前提下，将当前 manager 从 centroid 升级为更强但仍轻量的分类器，例如逻辑回归或小型线性层，以进一步利用 soft label、难样本加权等监督策略。"
+  },
+  {
+    "type": "paragraph",
+    "text": "第二，基于当前最优版本，整理系统性的消融实验，包括无前端稀疏/面积约束与有约束对比、rule manager 与统计特征 centroid 以及混合特征 centroid 对比、只用统计特征与统计加局部 DINO 语义特征对比。"
+  },
+  {
+    "type": "paragraph",
+    "text": "从论文写作角度看，当前项目已经具备较完整的方法故事线和实验支撑，下一步重点应转向稳定扩展实验矩阵，以及总结方法贡献表达。"
+  }
+]
