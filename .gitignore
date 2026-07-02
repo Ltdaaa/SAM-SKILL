@@ -29,3 +29,5 @@ data/**/masks/
 data/**/previews/
 *.bin
 *.onnx
+
+.DS_Store
