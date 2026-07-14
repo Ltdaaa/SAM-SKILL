@@ -8,10 +8,10 @@ from pathlib import Path
 
 
 def instruction_for(row: dict) -> tuple[str, str]:
-    domain = row.get("dataset_name", "unknown")
+    domain = str(row.get("dataset_name", "unknown")).strip().lower()
     if domain == "kvasir":
         return "segment the polyp", "polyp"
-    if domain == "isic_raw":
+    if domain in {"isic", "isic_raw"}:
         # The generated ISIC records inherited the Kvasir "polyp" template.
         return "segment the skin lesion", "skin lesion"
     if domain == "voc":
@@ -39,6 +39,8 @@ def process(path: Path, backup: bool) -> Counter:
             row = json.loads(line)
             instruction, target_class = instruction_for(row)
             row["instruction"] = instruction
+            # Keep legacy readers aligned with the canonical instruction field.
+            row["text_instruction"] = instruction
             row["target_class"] = target_class
             target.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
             counts[(row["dataset_name"], instruction)] += 1

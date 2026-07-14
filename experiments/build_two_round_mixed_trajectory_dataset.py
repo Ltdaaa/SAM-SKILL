@@ -209,8 +209,8 @@ def _project_text(text_embedding, output_dim: int, projector=None):
 
 def _default_instruction(sample: SegmentationSample) -> str:
     if sample.target_class:
-        return f"a {sample.target_class}"
-    return "a polyp"
+        return f"segment the {sample.target_class}"
+    return "segment the target object"
 
 
 def _infer_target_class(text_instruction: str) -> str:
@@ -268,14 +268,38 @@ def _empty_prompt():
 
 def _load_samples(args) -> list[SegmentationSample]:
     if args.dataset_type == "kvasir":
-        return find_kvasir_samples(args.kvasir_root, max_samples=args.max_samples, start_index=args.start_index, instruction="a polyp")
+        return find_kvasir_samples(
+            args.kvasir_root,
+            max_samples=args.max_samples,
+            start_index=args.start_index,
+            instruction="segment the polyp",
+        )
     if args.dataset_type == "isic_raw":
-        return find_isic_raw_samples(args.isic_root, max_samples=args.max_samples, start_index=args.start_index, instruction="a polyp")
+        return find_isic_raw_samples(
+            args.isic_root,
+            max_samples=args.max_samples,
+            start_index=args.start_index,
+            instruction="segment the skin lesion",
+        )
     if args.dataset_type == "voc":
         return find_voc_segmentation_samples(args.voc_root, split=args.voc_split, max_samples=args.max_samples, start_index=args.start_index)
     samples: list[SegmentationSample] = []
-    samples.extend(find_kvasir_samples(args.kvasir_root, max_samples=args.max_samples, start_index=args.start_index, instruction="a polyp"))
-    samples.extend(find_isic_raw_samples(args.isic_root, max_samples=args.max_samples, start_index=args.start_index, instruction="a polyp"))
+    samples.extend(
+        find_kvasir_samples(
+            args.kvasir_root,
+            max_samples=args.max_samples,
+            start_index=args.start_index,
+            instruction="segment the polyp",
+        )
+    )
+    samples.extend(
+        find_isic_raw_samples(
+            args.isic_root,
+            max_samples=args.max_samples,
+            start_index=args.start_index,
+            instruction="segment the skin lesion",
+        )
+    )
     remaining = max(0, args.max_samples - len(samples))
     if remaining > 0:
         samples.extend(find_voc_segmentation_samples(args.voc_root, split=args.voc_split, max_samples=remaining, start_index=args.start_index))
