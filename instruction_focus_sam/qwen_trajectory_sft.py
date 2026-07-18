@@ -14,7 +14,10 @@ from .two_round_agent_features import build_round2_state_features
 
 
 ROUND1_ACTIONS: tuple[str, ...] = ("point", "box", "point_box")
-ROUND2_ACTIONS: tuple[str, ...] = ("keep", "add_pos_point", "add_neg_point", "refine_box")
+ROUND2_ACTIONS: tuple[str, ...] = (
+    "keep", "add_pos_point", "add_neg_point", "add_pos_points",
+    "add_neg_points", "add_pos_neg_points", "refine_box",
+)
 ROUND1_ACTION_GUIDANCE = {
     "point": "small compact target or very localized focus",
     "box": "large complete target with stable extent",
@@ -24,6 +27,9 @@ ROUND2_ACTION_GUIDANCE = {
     "keep": "current mask is already good enough",
     "add_pos_point": "mask is missing focused target region",
     "add_neg_point": "mask includes extra low-focus region that should be suppressed",
+    "add_pos_points": "mask misses multiple focused target regions that need positive points",
+    "add_neg_points": "mask includes multiple low-focus regions that need negative points",
+    "add_pos_neg_points": "mask simultaneously misses focused regions and includes low-focus regions",
     "refine_box": "mask extent is unstable and needs a tighter focus-aligned box",
 }
 
@@ -39,10 +45,12 @@ def map_round2_action_to_family(raw_action: str) -> str:
     action = str(raw_action)
     if action == "keep_round1":
         return "keep"
-    if action == "add_pos_point":
-        return "add_pos_point"
+    if action in {"add_pos_point", "add_pos_points"}:
+        return action
     if action in {"add_neg_point", "add_neg_points"}:
-        return "add_neg_point"
+        return action
+    if action in {"add_pos_neg_points", "add_mixed_points"}:
+        return "add_pos_neg_points"
     if action in {"tighten_box", "add_local_box"}:
         return "refine_box"
     if action == "add_pos_point_box":

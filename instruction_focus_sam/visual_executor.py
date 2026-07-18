@@ -9,7 +9,10 @@ import numpy as np
 
 
 ROUND1_VISUAL_ACTIONS = ("point", "box", "point_box")
-ROUND2_VISUAL_ACTIONS = ("keep", "add_pos_point", "add_neg_point", "refine_box")
+ROUND2_VISUAL_ACTIONS = (
+    "keep", "add_pos_point", "add_neg_point", "add_pos_points",
+    "add_neg_points", "add_pos_neg_points", "refine_box",
+)
 
 
 @dataclass(frozen=True)

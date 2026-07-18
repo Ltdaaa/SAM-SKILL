@@ -47,3 +47,56 @@ def test_build_round2_correction_prompt_from_state_generates_negative_point() ->
     assert correction.kind == "point"
     assert correction.negative_points is not None
     assert len(correction.negative_points) == 1
+
+
+def test_build_round2_correction_prompt_supports_multi_positive_points() -> None:
+    focus_map = np.zeros((8, 8), dtype=np.float32)
+    focus_map[0:2, 0:2] = 1.0
+    focus_map[6:8, 6:8] = 1.0
+    round1_mask = np.zeros((8, 8), dtype=bool)
+
+    correction = build_round2_correction_prompt_from_state(
+        action="add_pos_points", focus_map=focus_map, round1_mask=round1_mask,
+        image_shape=(8, 8), base_prompt=Prompt(kind="point", point=(4.0, 4.0)),
+    )
+
+    assert correction.points is not None
+    assert len(correction.points) == 2
+    assert correction.negative_points is None
+
+
+def test_build_round2_correction_prompt_supports_multi_negative_points() -> None:
+    focus_map = np.ones((8, 8), dtype=np.float32)
+    focus_map[0:2, 0:2] = 0.0
+    focus_map[6:8, 6:8] = 0.0
+    round1_mask = np.zeros((8, 8), dtype=bool)
+    round1_mask[0:2, 0:2] = True
+    round1_mask[6:8, 6:8] = True
+
+    correction = build_round2_correction_prompt_from_state(
+        action="add_neg_points", focus_map=focus_map, round1_mask=round1_mask,
+        image_shape=(8, 8), base_prompt=Prompt(kind="point", point=(4.0, 4.0)),
+    )
+
+    assert correction.negative_points is not None
+    assert len(correction.negative_points) == 2
+    assert correction.points is None
+
+
+def test_build_round2_correction_prompt_supports_combined_points() -> None:
+    focus_map = np.zeros((8, 8), dtype=np.float32)
+    focus_map[0:2, 0:2] = 1.0
+    focus_map[6:8, 6:8] = 1.0
+    round1_mask = np.zeros((8, 8), dtype=bool)
+    round1_mask[0:2, 6:8] = True
+    round1_mask[6:8, 0:2] = True
+
+    correction = build_round2_correction_prompt_from_state(
+        action="add_pos_neg_points", focus_map=focus_map, round1_mask=round1_mask,
+        image_shape=(8, 8), base_prompt=Prompt(kind="point", point=(4.0, 4.0)),
+    )
+
+    assert correction.points is not None
+    assert len(correction.points) == 2
+    assert correction.negative_points is not None
+    assert len(correction.negative_points) == 2

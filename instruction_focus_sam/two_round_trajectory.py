@@ -168,6 +168,8 @@ def build_round2_correction_specs(
 ) -> list[CorrectionPromptSpec]:
     image_h, image_w = image_shape[:2]
     specs: list[CorrectionPromptSpec] = []
+    positive_points: tuple[tuple[float, float], ...] = ()
+    negative_points: tuple[tuple[float, float], ...] = ()
     if feedback_type in {"under_segmented", "mixed_error"}:
         for point in _representative_points(missing_mask, image_shape, max_points=2):
             specs.append(
@@ -178,6 +180,7 @@ def build_round2_correction_specs(
                 )
             )
         points = tuple(_representative_points(missing_mask, image_shape, max_points=2))
+        positive_points = points
         if len(points) >= 2:
             specs.append(
                 CorrectionPromptSpec(
@@ -205,6 +208,7 @@ def build_round2_correction_specs(
                 )
     if feedback_type in {"over_segmented", "mixed_error"}:
         neg_points = tuple(_representative_points(extra_mask, image_shape, max_points=2))
+        negative_points = neg_points
         if neg_points:
             specs.append(
                 CorrectionPromptSpec(
@@ -230,6 +234,18 @@ def build_round2_correction_specs(
                     prompt=Prompt(kind="box", box=local_box),
                 )
             )
+    if feedback_type == "mixed_error" and positive_points and negative_points:
+        specs.append(
+            CorrectionPromptSpec(
+                action_type="add_pos_neg_points",
+                prompt_variant="repair_missing_suppress_extra_multi",
+                prompt=Prompt(
+                    kind="point",
+                    points=positive_points,
+                    negative_points=negative_points,
+                ),
+            )
+        )
     if feedback_type == "already_good":
         center = (float(image_w) / 2.0, float(image_h) / 2.0)
         specs.append(
@@ -239,7 +255,7 @@ def build_round2_correction_specs(
                 prompt=Prompt(kind="point", point=center),
             )
         )
-    return specs[:4]
+    return specs
 
 
 class TwoRoundTrajectoryWriter:

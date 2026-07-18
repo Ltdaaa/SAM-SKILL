@@ -75,12 +75,38 @@ def build_round2_correction_prompt_from_state(
         if not point:
             point = _representative_points(high_focus, max_points=1, image_shape=image_shape)
         return Prompt(kind="point", point=point[0] if point else _image_center(image_shape))
+    if action == "add_pos_points":
+        candidate = np.logical_and(high_focus, np.logical_not(mask))
+        points = _representative_points(candidate, max_points=2, image_shape=image_shape)
+        if not points:
+            points = _representative_points(high_focus, max_points=2, image_shape=image_shape)
+        return Prompt(kind="point", points=tuple(points) if points else (_image_center(image_shape),))
     if action == "add_neg_point":
         candidate = np.logical_and(mask, focus <= 0.25)
         point = _representative_points(candidate, max_points=1, image_shape=image_shape)
         if not point:
             point = _representative_points(mask, max_points=1, image_shape=image_shape)
         return Prompt(kind="point", negative_points=tuple(point[:1]))
+    if action == "add_neg_points":
+        candidate = np.logical_and(mask, focus <= 0.25)
+        points = _representative_points(candidate, max_points=2, image_shape=image_shape)
+        if not points:
+            points = _representative_points(mask, max_points=2, image_shape=image_shape)
+        return Prompt(kind="point", negative_points=tuple(points))
+    if action == "add_pos_neg_points":
+        positive_candidate = np.logical_and(high_focus, np.logical_not(mask))
+        negative_candidate = np.logical_and(mask, focus <= 0.25)
+        positive_points = _representative_points(positive_candidate, max_points=2, image_shape=image_shape)
+        negative_points = _representative_points(negative_candidate, max_points=2, image_shape=image_shape)
+        if not positive_points:
+            positive_points = _representative_points(high_focus, max_points=2, image_shape=image_shape)
+        if not negative_points:
+            negative_points = _representative_points(mask, max_points=2, image_shape=image_shape)
+        return Prompt(
+            kind="point",
+            points=tuple(positive_points) if positive_points else (_image_center(image_shape),),
+            negative_points=tuple(negative_points),
+        )
     if action in {"refine_box", "refine_point_box"}:
         candidate = high_focus if int(np.count_nonzero(high_focus)) > 0 else mask
         box = _representative_box(candidate, image_shape)

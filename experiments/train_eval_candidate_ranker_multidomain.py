@@ -27,17 +27,21 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-ROUND2_ACTIONS = ("keep", "add_pos_point", "add_neg_point", "refine_box")
+ROUND2_ACTIONS = (
+    "keep", "add_pos_point", "add_neg_point", "add_pos_points",
+    "add_neg_points", "add_pos_neg_points", "refine_box",
+)
 ACTION_TO_ID = {name: i for i, name in enumerate(ROUND2_ACTIONS)}
 
 R2_ACTION_MAP = {
     "keep_round1": "keep",
     "add_pos_point": "add_pos_point",
-    "add_pos_points": "add_pos_point",
+    "add_pos_points": "add_pos_points",
     "add_local_box": "add_pos_point",
     "add_pos_point_box": "add_pos_point",
     "add_neg_point": "add_neg_point",
-    "add_neg_points": "add_neg_point",
+    "add_neg_points": "add_neg_points",
+    "add_pos_neg_points": "add_pos_neg_points",
     "tighten_box": "refine_box",
 }
 

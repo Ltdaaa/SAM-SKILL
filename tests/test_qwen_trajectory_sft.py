@@ -37,7 +37,9 @@ def _trajectory_row(
 
 def test_map_round2_action_to_family_collapses_raw_actions() -> None:
     assert map_round2_action_to_family("keep_round1") == "keep"
-    assert map_round2_action_to_family("add_neg_points") == "add_neg_point"
+    assert map_round2_action_to_family("add_pos_points") == "add_pos_points"
+    assert map_round2_action_to_family("add_neg_points") == "add_neg_points"
+    assert map_round2_action_to_family("add_mixed_points") == "add_pos_neg_points"
     assert map_round2_action_to_family("tighten_box") == "refine_box"
 
 
@@ -68,5 +70,5 @@ def test_build_round2_supervision_rows_keeps_best_branch_per_state() -> None:
 
     assert len(supervision) == 2
     labels = {row["state_id"]: row["target_action"] for row in supervision}
-    assert labels["kvasir::img1::point_center"] == "add_neg_point"
+    assert labels["kvasir::img1::point_center"] == "add_neg_points"
     assert labels["kvasir::img1::box_tight"] == "keep"
