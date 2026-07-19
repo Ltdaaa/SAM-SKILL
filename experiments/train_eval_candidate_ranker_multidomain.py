@@ -65,6 +65,7 @@ class State:
     r1_prompt_params: dict
     r1_iou_recorded: float
     candidates: list[Candidate]
+    target_class: str = ""
 
 
 def _resize_mask_to_focus(mask: np.ndarray, focus_shape: tuple[int, int]) -> np.ndarray:
@@ -223,6 +224,7 @@ def load_states(data_dir: Path, grid: int, max_states: int | None = None) -> lis
                 r1_prompt_params=r1_params,
                 r1_iou_recorded=float(base["final_outcome"]["round1_iou"]),
                 candidates=_dedup_candidates(candidates),
+                target_class=str(base.get("target_class", "")),
             )
         )
         if max_states is not None and len(states) >= max_states:
@@ -679,10 +681,30 @@ def find_image_and_gt(state: State):
         image = np.asarray(Image.open(image_path).convert("RGB"))
         gt_raw = np.asarray(Image.open(gt_path))
         if state.domain == "voc":
-            ids = [int(value) for value in np.unique(gt_raw) if int(value) not in (0, 255)]
-            if not ids:
+            object_ids = [
+                int(value) for value in np.unique(gt_raw) if int(value) not in (0, 255)
+            ]
+            if not object_ids:
                 return None, None
-            best_id = max(ids, key=lambda value: int(np.count_nonzero(gt_raw == value)))
+            matching_ids = []
+            class_path = gt_path.parent.parent / "SegmentationClass" / gt_path.name
+            if state.target_class and class_path.exists():
+                from qwen_voc_round1_grid_grounding import VOC_CLASS_IDS
+
+                target_id = VOC_CLASS_IDS.get(state.target_class.strip().lower())
+                if target_id is not None:
+                    class_mask = np.asarray(Image.open(class_path), dtype=np.uint8)
+                    for object_id in object_ids:
+                        region = gt_raw == object_id
+                        values = class_mask[region]
+                        values = values[(values != 0) & (values != 255)]
+                        class_id = int(np.bincount(values).argmax()) if values.size else None
+                        if class_id == target_id:
+                            matching_ids.append(object_id)
+            candidates = matching_ids or object_ids
+            best_id = max(
+                candidates, key=lambda value: int(np.count_nonzero(gt_raw == value))
+            )
             gt = gt_raw == best_id
         else:
             gt = gt_raw > 127
@@ -702,7 +724,7 @@ def find_image_and_gt(state: State):
     return None, None
 
 
-def run_sam(predictor, image: np.ndarray, prompt):
+def run_sam(predictor, image: np.ndarray, prompt, multimask_output: bool = False):
     sam_input = {}
     if prompt.box is not None:
         sam_input["box"] = np.asarray(prompt.box, dtype=np.float32)
@@ -723,9 +745,12 @@ def run_sam(predictor, image: np.ndarray, prompt):
     if not sam_input:
         return None
     predictor.set_image(image)
-    masks, _, _ = predictor.predict(**sam_input, multimask_output=False)
+    masks, scores, _ = predictor.predict(
+        **sam_input, multimask_output=multimask_output
+    )
     predictor.reset_image()
-    return masks[0].astype(np.float32)
+    index = int(np.argmax(scores)) if multimask_output else 0
+    return masks[index].astype(np.float32)
 
 
 def compute_iou(pred, gt) -> float:
@@ -756,7 +781,12 @@ def evaluate_sam(states: list[State], choices, args, name: str):
             corrected_iou = r1_iou
         else:
             prompt = reconstruct_prompt(cand.prompt_params)
-            mask = run_sam(predictor, image, prompt)
+            mask = run_sam(
+                predictor,
+                image,
+                prompt,
+                multimask_output=getattr(args, "sam_multimask_output", False),
+            )
             corrected_iou = r1_iou if mask is None else compute_iou(mask, gt)
         rows.append({
             "tid": state.tid,
