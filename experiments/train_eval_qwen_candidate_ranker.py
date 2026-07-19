@@ -291,11 +291,20 @@ def build_user_prompt(
     cand: Candidate,
     grid: int,
     features: dict[str, float] | None = None,
+    target_selection_rule: str = "none",
 ) -> str:
     features = features or _mask_features(state.mask, state.focus)
     instruction = getattr(state, "instruction", "") or "segment the instructed target"
+    rule_text = ""
+    if target_selection_rule == "largest":
+        rule_text = (
+            "Target-selection rule: if multiple instances match, the target is "
+            "the largest visible same-class instance. Do not assume the current "
+            "box or mask selected the correct instance.\n"
+        )
     return (
         f"Segmentation instruction: {instruction}\n"
+        f"{rule_text}"
         f"Domain: {state.domain}\n"
         f"Round-1 prompt variant: {state.r1_variant}\n"
         f"Current mask area: {features['area_pct']:.4f}\n"
@@ -409,10 +418,11 @@ class CollatedStates:
 
 
 class QwenStateCollator:
-    def __init__(self, processor, grid: int, panel_size: int):
+    def __init__(self, processor, grid: int, panel_size: int, target_selection_rule: str = "none"):
         self.processor = processor
         self.grid = grid
         self.panel_size = panel_size
+        self.target_selection_rule = target_selection_rule
 
     def __call__(self, states: list[State]) -> CollatedStates:
         import torch
@@ -435,7 +445,13 @@ class QwenStateCollator:
                     self.panel_size,
                     image_shape,
                 )
-                user_prompt = build_user_prompt(state, cand, self.grid, features)
+                user_prompt = build_user_prompt(
+                    state,
+                    cand,
+                    self.grid,
+                    features,
+                    self.target_selection_rule,
+                )
                 messages = [
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {
@@ -496,7 +512,8 @@ def load_qwen_value_model(args, trainable: bool):
     )
     base_model.config.use_cache = False
 
-    if args.lora_path:
+    lora_state_path = getattr(args, "lora_state_path", None)
+    if args.lora_path and lora_state_path is None:
         from peft import PeftModel
 
         model = PeftModel.from_pretrained(
@@ -505,7 +522,12 @@ def load_qwen_value_model(args, trainable: bool):
             is_trainable=trainable,
         )
     else:
-        from peft import LoraConfig, TaskType, get_peft_model
+        from peft import (
+            LoraConfig,
+            TaskType,
+            get_peft_model,
+            set_peft_model_state_dict,
+        )
 
         config = LoraConfig(
             task_type=TaskType.CAUSAL_LM,
@@ -515,6 +537,20 @@ def load_qwen_value_model(args, trainable: bool):
             target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
         )
         model = get_peft_model(base_model, config)
+        if lora_state_path is not None:
+            if lora_state_path.suffix == ".safetensors":
+                from safetensors.torch import load_file
+
+                lora_state = load_file(str(lora_state_path), device="cpu")
+            else:
+                payload = torch.load(lora_state_path, map_location="cpu", weights_only=True)
+                lora_state = payload.get("lora", payload)
+            load_result = set_peft_model_state_dict(model, lora_state)
+            print(
+                f"Loaded exact LoRA state: {lora_state_path} "
+                f"missing={len(load_result.missing_keys)} "
+                f"unexpected={len(load_result.unexpected_keys)}"
+            )
 
     if trainable:
         model.enable_input_require_grads()
@@ -587,18 +623,25 @@ def delta_iou_objective(scores, targets, groups, args):
         expected_delta = torch.sum(policy * true)
         policy_loss = -expected_delta
 
+        oracle_index = torch.argmax(true).view(1)
+        oracle_ce_loss = F.cross_entropy(
+            (pred / args.oracle_temperature).view(1, -1), oracle_index
+        )
+
         oracle_gain = torch.clamp(true.max(), min=0.0)
         weight = 1.0 + args.gain_weight * oracle_gain.detach()
         combined = (
             args.value_weight * value_loss
             + args.rank_weight * rank_loss
             + args.policy_weight * policy_loss
+            + args.oracle_ce_weight * oracle_ce_loss
         )
         weighted_losses.append(combined * weight)
         weights.append(weight)
         details["value_loss"] += float(value_loss.detach().cpu())
         details["rank_loss"] += float(rank_loss.detach().cpu())
         details["soft_expected_delta"] += float(expected_delta.detach().cpu())
+        details["oracle_ce_loss"] += float(oracle_ce_loss.detach().cpu())
 
     loss = torch.stack(weighted_losses).sum() / torch.stack(weights).sum().clamp_min(1e-6)
     count = max(len(groups), 1)
@@ -608,7 +651,12 @@ def delta_iou_objective(scores, targets, groups, args):
 def _make_loader(states, processor, args, shuffle: bool, batch_states: int | None = None):
     from torch.utils.data import DataLoader
 
-    collator = QwenStateCollator(processor, args.grid, args.panel_size)
+    collator = QwenStateCollator(
+        processor,
+        args.grid,
+        args.panel_size,
+        getattr(args, "target_selection_rule", "none"),
+    )
     return DataLoader(
         StateDataset(states),
         batch_size=batch_states or args.batch_states,
@@ -673,14 +721,22 @@ def _gate_metrics(states, cached_scores, gate) -> tuple[float, float]:
 
 def tune_gain_gate(states, cached_scores, args) -> tuple[dict[str, float], dict[str, float]]:
     values = np.linspace(args.gate_min, args.gate_max, args.gate_steps)
+
+    def is_better(metric, reference) -> bool:
+        if metric[1] > args.max_gate_degraded_rate + 1e-12:
+            return False
+        if reference[1] > args.max_gate_degraded_rate + 1e-12:
+            return True
+        return metric[0] > reference[0] + 1e-9 or (
+            abs(metric[0] - reference[0]) <= 1e-9 and metric[1] < reference[1]
+        )
+
     best_scalar = None
     best_metric = (-math.inf, math.inf)
     for value in values:
         gate = {action: float(value) for action in CORRECTION_ACTIONS}
         metric = _gate_metrics(states, cached_scores, gate)
-        if metric[0] > best_metric[0] + 1e-9 or (
-            abs(metric[0] - best_metric[0]) <= 1e-9 and metric[1] < best_metric[1]
-        ):
+        if is_better(metric, best_metric):
             best_scalar = float(value)
             best_metric = metric
 
@@ -693,22 +749,20 @@ def tune_gain_gate(states, cached_scores, args) -> tuple[dict[str, float], dict[
                 candidate_gate = gate.copy()
                 candidate_gate[action] = float(value)
                 metric = _gate_metrics(states, cached_scores, candidate_gate)
-                if metric[0] > local_best_metric[0] + 1e-9 or (
-                    abs(metric[0] - local_best_metric[0]) <= 1e-9
-                    and metric[1] < local_best_metric[1]
-                ):
+                if is_better(metric, local_best_metric):
                     local_best_gate = candidate_gate
                     local_best_metric = metric
             gate = local_best_gate
 
     action_metric = _gate_metrics(states, cached_scores, gate)
     scalar_gate = {action: float(best_scalar) for action in CORRECTION_ACTIONS}
-    if best_metric[0] > action_metric[0] + 1e-9:
+    if is_better(best_metric, action_metric):
         gate = scalar_gate
         action_metric = best_metric
     print(
         f"gain_gate={gate} val_delta={action_metric[0]:.4f} "
-        f"val_degraded={action_metric[1]:.1%}"
+        f"val_degraded={action_metric[1]:.1%} "
+        f"max_degraded={args.max_gate_degraded_rate:.1%}"
     )
     return gate, {"offline_delta": action_metric[0], "degraded": action_metric[1]}
 
@@ -804,7 +858,7 @@ def verify_saved_checkpoint_roundtrip(
     processor,
     states,
     args,
-    lora_path: Path,
+    lora_state_path: Path,
     value_head_path: Path,
 ):
     """Compare in-memory and freshly reloaded candidate scores on identical states."""
@@ -827,8 +881,10 @@ def verify_saved_checkpoint_roundtrip(
         torch.cuda.empty_cache()
 
     old_lora_path = args.lora_path
+    old_lora_state_path = getattr(args, "lora_state_path", None)
     old_value_head_path = args.value_head_path
-    args.lora_path = lora_path
+    args.lora_path = None
+    args.lora_state_path = lora_state_path
     args.value_head_path = value_head_path
     reloaded_model, reloaded_head, reloaded_processor = load_qwen_value_model(
         args, trainable=False
@@ -870,6 +926,7 @@ def verify_saved_checkpoint_roundtrip(
         ),
     }
     args.lora_path = old_lora_path
+    args.lora_state_path = old_lora_state_path
     args.value_head_path = old_value_head_path
     return reloaded_model, reloaded_head, reloaded_processor, report
 
@@ -892,6 +949,24 @@ def _decision_rows(states, choices):
             }
         )
     return rows
+
+
+def _end_to_end_summary(success_summary: dict, total_images: int) -> dict:
+    """Count detector failures as unchanged zero-IoU cases."""
+    successful = int(success_summary.get("n", 0))
+    scale = successful / max(total_images, 1)
+    return {
+        "n": total_images,
+        "successful": successful,
+        "detection_failures": max(0, total_images - successful),
+        "r1_iou": float(success_summary.get("r1_iou", 0.0) * scale),
+        "corrected_iou": float(success_summary.get("corrected_iou", 0.0) * scale),
+        "delta_iou": float(success_summary.get("delta_iou", 0.0) * scale),
+        "oracle_delta": float(success_summary.get("oracle_delta", 0.0) * scale),
+        "improved": float(success_summary.get("improved", 0.0) * scale),
+        "degraded": float(success_summary.get("degraded", 0.0) * scale),
+        "actions": dict(success_summary.get("actions", {})),
+    }
 
 
 def main() -> None:
@@ -929,6 +1004,7 @@ def main() -> None:
         ),
     )
     parser.add_argument("--lora-path", type=Path, default=None)
+    parser.add_argument("--lora-state-path", type=Path, default=None)
     parser.add_argument("--value-head-path", type=Path, default=None)
     parser.add_argument("--gate-path", type=Path, default=None)
     parser.add_argument("--split-manifest", type=Path, default=None)
@@ -936,10 +1012,21 @@ def main() -> None:
 
     parser.add_argument("--device", default="cuda:1")
     parser.add_argument("--sam-device", default="cuda:1")
+    parser.add_argument(
+        "--sam-multimask-output",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use SAM's highest-scoring mask, matching OWL-ViT Round-1 evaluation.",
+    )
     parser.add_argument("--attn-implementation", default="eager")
     parser.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--grid", type=int, default=14)
     parser.add_argument("--panel-size", type=int, default=224)
+    parser.add_argument(
+        "--target-selection-rule",
+        choices=("none", "largest"),
+        default="none",
+    )
     parser.add_argument("--min-pixels", type=int, default=224 * 224)
     parser.add_argument("--max-pixels", type=int, default=224 * 448)
     parser.add_argument("--seed", type=int, default=42)
@@ -963,10 +1050,12 @@ def main() -> None:
     parser.add_argument("--value-weight", type=float, default=1.0)
     parser.add_argument("--rank-weight", type=float, default=0.2)
     parser.add_argument("--policy-weight", type=float, default=0.5)
+    parser.add_argument("--oracle-ce-weight", type=float, default=0.0)
     parser.add_argument("--gain-weight", type=float, default=4.0)
     parser.add_argument("--min-rank-gap", type=float, default=0.005)
     parser.add_argument("--rank-temperature", type=float, default=0.05)
     parser.add_argument("--choice-temperature", type=float, default=0.05)
+    parser.add_argument("--oracle-temperature", type=float, default=0.10)
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument("--max-checkpoint-val-states", type=int, default=300)
     parser.add_argument("--save-every-epoch", action="store_true")
@@ -976,12 +1065,18 @@ def main() -> None:
     parser.add_argument("--gate-max", type=float, default=0.20)
     parser.add_argument("--gate-steps", type=int, default=26)
     parser.add_argument("--action-gate-passes", type=int, default=2)
+    parser.add_argument("--max-gate-degraded-rate", type=float, default=1.0)
     parser.add_argument("--skip-sam-eval", action="store_true")
     parser.add_argument("--max-eval-states", type=int, default=200)
     args = parser.parse_args()
 
-    if args.eval_only and (args.lora_path is None or args.value_head_path is None):
-        parser.error("--eval-only requires --lora-path and --value-head-path")
+    if args.eval_only and (
+        (args.lora_path is None and args.lora_state_path is None)
+        or args.value_head_path is None
+    ):
+        parser.error(
+            "--eval-only requires --lora-path/--lora-state-path and --value-head-path"
+        )
 
     import torch
 
@@ -1016,6 +1111,18 @@ def main() -> None:
             model, value_head, processor, train_states, val_states, args
         )
         model.save_pretrained(str(args.output_dir / "best_lora"))
+        from peft import get_peft_model_state_dict
+
+        exact_lora_path = args.output_dir / "qwen_lora_state.pt"
+        torch.save(
+            {
+                "lora": {
+                    key: value.detach().cpu().clone()
+                    for key, value in get_peft_model_state_dict(model).items()
+                }
+            },
+            exact_lora_path,
+        )
         torch.save(
             {
                 "value_head": value_head.state_dict(),
@@ -1032,7 +1139,7 @@ def main() -> None:
                 processor,
                 val_states[: args.max_checkpoint_val_states],
                 args,
-                args.output_dir / "best_lora",
+                exact_lora_path,
                 args.output_dir / "qwen_delta_value_head.pt",
             )
             (args.output_dir / "roundtrip_verification.json").write_text(
@@ -1078,6 +1185,7 @@ def main() -> None:
             "value_weight": args.value_weight,
             "rank_weight": args.rank_weight,
             "policy_weight": args.policy_weight,
+            "oracle_ce_weight": args.oracle_ce_weight,
             "gain_weight": args.gain_weight,
         },
         "gain_gate": gain_gate,
@@ -1095,6 +1203,19 @@ def main() -> None:
     if not args.skip_sam_eval:
         sam_summary, sam_rows = evaluate_sam(test_states, choices, args, "sam_qwen_ranker")
         summaries["sam_qwen_ranker"] = sam_summary
+        split_path = args.split_manifest or (args.output_dir / "split_manifest.json")
+        split_payload = json.loads(split_path.read_text(encoding="utf-8"))
+        test_total = int(split_payload.get("test_total_images", len(test_states)))
+        end_to_end = _end_to_end_summary(sam_summary, test_total)
+        summaries["sam_qwen_ranker_end_to_end"] = end_to_end
+        print(
+            "sam_qwen_ranker_end_to_end: "
+            f"n={end_to_end['n']} successful={end_to_end['successful']} "
+            f"failures={end_to_end['detection_failures']} "
+            f"r1={end_to_end['r1_iou']:.4f} "
+            f"corr={end_to_end['corrected_iou']:.4f} "
+            f"delta={end_to_end['delta_iou']:.4f}"
+        )
         (args.output_dir / "sam_rows_qwen.json").write_text(
             json.dumps(sam_rows, indent=2), encoding="utf-8"
         )
