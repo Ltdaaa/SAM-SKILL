@@ -65,6 +65,68 @@ class OpenClipTextEncoder:
 
 
 @dataclass(frozen=True)
+class OpenClipImageEncoderConfig:
+    model_name: str = "ViT-B-32"
+    pretrained: str = "laion2b_s34b_b79k"
+    device: str = "cpu"
+    checkpoint_path: str | None = None
+
+
+class OpenClipImageEncoder:
+    """Lazy open_clip image encoder adapter.
+
+    与 OpenClipTextEncoder 使用同一套权重时，图像 / 文本嵌入处于同一空间，
+    余弦相似度可直接作为 CLIP 图文对齐分数（前置规则的双信号之一），
+    同时也可作为检索式 ICL 的图像特征。
+    """
+
+    def __init__(self, config: OpenClipImageEncoderConfig) -> None:
+        self.config = config
+        self._model: Any | None = None
+        self._preprocess: Any | None = None
+        self._torch: Any | None = None
+
+    def encode(self, image: np.ndarray) -> np.ndarray:
+        """输入 (H, W, 3) uint8/float 图像，输出归一化图像嵌入。"""
+        self._ensure_loaded()
+        assert self._model is not None
+        assert self._preprocess is not None
+
+        pil_image = _to_pil_image(image)
+        tensor = self._preprocess(pil_image).unsqueeze(0)
+        if hasattr(tensor, "to"):
+            tensor = tensor.to(self.config.device)
+
+        context = self._torch.inference_mode() if hasattr(self._torch, "inference_mode") else nullcontext()
+        with context:
+            embedding = self._model.encode_image(tensor)
+        return _normalize_vector(_to_numpy(embedding)[0])
+
+    def alignment_score(self, image: np.ndarray, instruction_embedding: np.ndarray) -> float:
+        """图像嵌入与（同空间）文本嵌入的余弦相似度，截断到 [0, 1]。"""
+        image_embedding = self.encode(image)
+        text = _normalize_vector(np.asarray(instruction_embedding, dtype=np.float32))
+        return float(min(1.0, max(0.0, float(np.dot(image_embedding, text)))))
+
+    def _ensure_loaded(self) -> None:
+        if self._model is not None:
+            return
+        open_clip = _import_optional("open_clip", "open_clip_torch")
+        self._torch = _import_optional("torch", "torch")
+        pretrained = self.config.checkpoint_path or self.config.pretrained
+        model, _, preprocess = open_clip.create_model_and_transforms(
+            self.config.model_name,
+            pretrained=pretrained,
+        )
+        if hasattr(model, "to"):
+            model = model.to(self.config.device)
+        if hasattr(model, "eval"):
+            model.eval()
+        self._model = model
+        self._preprocess = preprocess
+
+
+@dataclass(frozen=True)
 class TransformersClipTextEncoderConfig:
     model_path: str
     tokenizer_path: str
@@ -255,6 +317,17 @@ def _import_optional(module_name: str, package_name: str) -> Any:
             f"Install optional dependency '{package_name}' to use this real model adapter."
         )
     return module
+
+
+def _to_pil_image(image: np.ndarray) -> Any:
+    from PIL import Image
+
+    arr = np.asarray(image)
+    if arr.ndim != 3 or arr.shape[-1] != 3:
+        raise ValueError("image must have shape (height, width, 3)")
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr.astype(np.float32), 0.0, 255.0).astype(np.uint8)
+    return Image.fromarray(arr)
 
 
 def _image_to_tensor(image: np.ndarray, torch: Any, device: str, image_size: int) -> Any:
