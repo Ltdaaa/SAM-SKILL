@@ -190,6 +190,86 @@ class TransformersClipTextEncoder:
 
 
 @dataclass(frozen=True)
+class TransformersClipDualEncoderConfig:
+    model_path: str
+    device: str = "cpu"
+    local_files_only: bool = True
+
+
+class TransformersClipDualEncoder:
+    """Lazy Transformers CLIPModel adapter：图像 + 文本同空间双塔编码。
+
+    同时承担两个角色：
+    - 检索式 ICL 的图像 / 文本特征提取；
+    - 前置规则的 CLIP 图文对齐分数（余弦相似度）。
+    """
+
+    def __init__(self, config: TransformersClipDualEncoderConfig) -> None:
+        self.config = config
+        self._model: Any | None = None
+        self._processor: Any | None = None
+        self._torch: Any | None = None
+
+    def encode_text(self, instruction: str) -> np.ndarray:
+        self._ensure_loaded()
+        assert self._processor is not None and self._model is not None
+        batch = self._processor(text=[instruction], return_tensors="pt", padding=True, truncation=True)
+        batch = _move_batch(batch, self.config.device)
+        context = self._torch.inference_mode() if hasattr(self._torch, "inference_mode") else nullcontext()
+        with context:
+            embedding = self._model.get_text_features(**batch)
+        return _normalize_vector(_to_numpy(embedding)[0])
+
+    def encode_image(self, image: np.ndarray) -> np.ndarray:
+        """输入 (H, W, 3) 图像，输出归一化图像嵌入。"""
+        self._ensure_loaded()
+        assert self._processor is not None and self._model is not None
+        batch = self._processor(images=_to_pil_image(image), return_tensors="pt")
+        batch = _move_batch(batch, self.config.device)
+        context = self._torch.inference_mode() if hasattr(self._torch, "inference_mode") else nullcontext()
+        with context:
+            embedding = self._model.get_image_features(**batch)
+        return _normalize_vector(_to_numpy(embedding)[0])
+
+    def alignment_score(self, image: np.ndarray, instruction: str) -> float:
+        """图像与文本指令的余弦相似度（同空间），截断到 [0, 1]。"""
+        image_embedding = self.encode_image(image)
+        text_embedding = self.encode_text(instruction)
+        return float(min(1.0, max(0.0, float(np.dot(image_embedding, text_embedding)))))
+
+    def _ensure_loaded(self) -> None:
+        if self._model is not None:
+            return
+        transformers = _import_optional("transformers", "transformers")
+        self._torch = _import_optional("torch", "torch")
+        transformers_logging = getattr(getattr(transformers, "utils", None), "logging", None)
+        if transformers_logging is not None and hasattr(transformers_logging, "set_verbosity_error"):
+            transformers_logging.set_verbosity_error()
+        self._processor = transformers.CLIPProcessor.from_pretrained(
+            self.config.model_path,
+            local_files_only=self.config.local_files_only,
+        )
+        model = transformers.CLIPModel.from_pretrained(
+            self.config.model_path,
+            local_files_only=self.config.local_files_only,
+        )
+        if hasattr(model, "to"):
+            model = model.to(self.config.device)
+        if hasattr(model, "eval"):
+            model.eval()
+        self._model = model
+
+
+def _move_batch(batch: Any, device: str) -> Any:
+    if hasattr(batch, "to"):
+        return batch.to(device)
+    return {
+        key: (value.to(device) if hasattr(value, "to") else value)
+        for key, value in dict(batch).items()
+    }
+
+
+@dataclass(frozen=True)
 class DinoV3DenseFeatureExtractorConfig:
     model_name: str = "vit_small_patch16_dinov3.lvd1689m"
     pretrained: bool = True
