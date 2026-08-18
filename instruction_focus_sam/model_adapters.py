@@ -218,6 +218,8 @@ class TransformersClipDualEncoder:
         context = self._torch.inference_mode() if hasattr(self._torch, "inference_mode") else nullcontext()
         with context:
             embedding = self._model.get_text_features(**batch)
+        # transformers>=5 返回 BaseModelOutputWithPooling，需取 pooler_output
+        embedding = getattr(embedding, "pooler_output", embedding)
         return _normalize_vector(_to_numpy(embedding)[0])
 
     def encode_image(self, image: np.ndarray) -> np.ndarray:
@@ -229,6 +231,7 @@ class TransformersClipDualEncoder:
         context = self._torch.inference_mode() if hasattr(self._torch, "inference_mode") else nullcontext()
         with context:
             embedding = self._model.get_image_features(**batch)
+        embedding = getattr(embedding, "pooler_output", embedding)
         return _normalize_vector(_to_numpy(embedding)[0])
 
     def alignment_score(self, image: np.ndarray, instruction: str) -> float:
@@ -245,10 +248,23 @@ class TransformersClipDualEncoder:
         transformers_logging = getattr(getattr(transformers, "utils", None), "logging", None)
         if transformers_logging is not None and hasattr(transformers_logging, "set_verbosity_error"):
             transformers_logging.set_verbosity_error()
-        self._processor = transformers.CLIPProcessor.from_pretrained(
-            self.config.model_path,
-            local_files_only=self.config.local_files_only,
-        )
+        try:
+            self._processor = transformers.CLIPProcessor.from_pretrained(
+                self.config.model_path,
+                local_files_only=self.config.local_files_only,
+            )
+        except (OSError, ValueError):
+            # 缓存快照缺 preprocessor_config.json 时，用默认图像预处理
+            # （224/center-crop/CLIP 标准归一化，与 openai/clip-vit-base-patch32 一致）
+            # 配合本地 tokenizer 组装 processor。
+            image_processor = transformers.CLIPImageProcessor()
+            tokenizer = transformers.CLIPTokenizer.from_pretrained(
+                self.config.model_path,
+                local_files_only=self.config.local_files_only,
+            )
+            self._processor = transformers.CLIPProcessor(
+                image_processor=image_processor, tokenizer=tokenizer
+            )
         model = transformers.CLIPModel.from_pretrained(
             self.config.model_path,
             local_files_only=self.config.local_files_only,
