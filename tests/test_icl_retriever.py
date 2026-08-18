@@ -62,8 +62,15 @@ def test_retrieve_uses_dual_channel_similarity(tmp_path) -> None:
         ],
     )
     library = TrajectoryLibrary.from_jsonl(jsonl, config=RetrievalConfig(top_k=1, image_weight=0.5))
-    library.image_embeddings = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
-    library.text_embeddings = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    # 按样例 id 赋嵌入，与库内排序无关
+    library.image_embeddings = np.array(
+        [[1.0, 0.0] if ex.trajectory_id == "plane" else [0.0, 1.0] for ex in library.examples],
+        dtype=np.float32,
+    )
+    library.text_embeddings = np.array(
+        [[1.0, 0.0] if ex.trajectory_id == "plane" else [0.0, 1.0] for ex in library.examples],
+        dtype=np.float32,
+    )
 
     retrieved = library.retrieve(
         image_embedding=np.array([1.0, 0.0], dtype=np.float32),
@@ -128,3 +135,64 @@ def test_build_index_uses_injected_embedders(tmp_path) -> None:
     retrieved = library.retrieve(image_embedding=np.array([1.0, 0.0]), text_embedding=np.array([1.0, 0.0]))
 
     assert retrieved[0].example.trajectory_id == "a"
+
+
+def _candidate_row(image_id: str, candidate: str, action: str, delta: float) -> dict:
+    """新版多候选轨迹行（voc_extended_r2_candidates 格式）。"""
+    return {
+        "trajectory_id": f"extended_{image_id}_{candidate}",
+        "dataset_name": "voc",
+        "image_id": image_id,
+        "image_path": f"data/VOCdevkit/VOC2012/JPEGImages/{image_id}.jpg",
+        "target_class": "person",
+        "instruction": "segment the person",
+        "candidate_name": candidate,
+        "round1_step": {"prompt_variant": "owlvit_top1_box_extended", "iou": 0.86},
+        "round2_step": {"action_type": action, "iou": 0.86 + delta},
+        "final_outcome": {"round1_iou": 0.86, "round2_iou": 0.86 + delta, "delta_iou": delta},
+    }
+
+
+def test_new_schema_rows_group_by_image_with_all_candidates(tmp_path) -> None:
+    jsonl = tmp_path / "trajectories.jsonl"
+    _write_jsonl(
+        jsonl,
+        [
+            _candidate_row("2007_001", "pos_1", "add_pos_point", -0.005),
+            _candidate_row("2007_001", "neg_1", "add_neg_point", 0.02),
+            _candidate_row("2007_001", "tight_1", "tighten_box", 0.10),
+            _candidate_row("2007_002", "pos_1", "add_pos_point", 0.30),
+        ],
+    )
+
+    library = TrajectoryLibrary.from_jsonl(jsonl)
+
+    # 4 行聚成 2 张图片
+    assert len(library) == 2
+    example = next(ex for ex in library.examples if ex.image_id == "2007_001")
+    assert example.text_instruction == "segment the person"  # instruction 字段回退
+    assert len(example.candidates) == 3
+    # tighten_box 映射到 refine_box 家族且 ΔIoU 最高 → 最优选择
+    actions = [c.action for c in example.candidates]
+    assert actions[0] == "refine_box"
+    assert example.round2_action == "refine_box"
+    assert example.delta_iou == pytest.approx(0.10)
+    assert example.outcome_tag == "improved"
+
+
+def test_format_grouped_example_lists_every_candidate(tmp_path) -> None:
+    jsonl = tmp_path / "trajectories.jsonl"
+    _write_jsonl(
+        jsonl,
+        [
+            _candidate_row("2007_001", "pos_1", "add_pos_point", -0.005),
+            _candidate_row("2007_001", "tight_1", "tighten_box", 0.10),
+        ],
+    )
+    library = TrajectoryLibrary.from_jsonl(jsonl)
+    text = format_icl_examples(library.retrieve())
+
+    assert "各候选动作的真实结果" in text
+    assert "- refine_box：真实 ΔIoU +0.10（improved）  ← 最优选择" in text
+    assert "- add_pos_point：真实 ΔIoU -0.01（degraded）" in text or "- add_pos_point：真实 ΔIoU -0.00" in text
+    assert "segment the person" in text

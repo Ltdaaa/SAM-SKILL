@@ -1,44 +1,45 @@
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
+from .qwen_trajectory_sft import map_round2_action_to_family
 from .two_round_trajectory import load_trajectory_rows
 
 
-# 轨迹库构建阶段（离线）可以使用真实 GT-IoU；线上推理只读库，不算 GT。
-RETRIEVED_EXAMPLE_FIELDS = (
-    "text_instruction",
-    "target_class",
-    "feedback_type",
-    "round1_action",
-    "round2_action",
-    "round1_iou",
-    "round2_iou",
-    "delta_iou",
-    "outcome_tag",
-)
+@dataclass(frozen=True)
+class CandidateOutcome:
+    """一个候选纠错动作在 R1→R2 上的真实结果（离线轨迹库构建时记录）。"""
+
+    action: str  # 已映射到四动作家族：keep / add_pos_point / add_neg_point / refine_box
+    raw_action: str  # 数据中的原始动作名（如 tighten_box）
+    delta_iou: float
+    round2_iou: float
+    candidate_name: str = ""
 
 
 @dataclass(frozen=True)
 class IclExample:
-    """一条可用于 ICL 示范的历史轨迹。"""
+    """一条可用于 ICL 示范的历史轨迹（按图片聚合，含全部候选动作结果）。"""
 
     trajectory_id: str
+    image_id: str
     image_path: str
     text_instruction: str
     target_class: str
     feedback_type: str
     round1_action: str
-    round2_action: str
+    round2_action: str  # 最佳候选（ΔIoU 最高者），保持向后兼容
     round1_iou: float
     round2_iou: float
     delta_iou: float
     outcome_tag: str
+    candidates: tuple[CandidateOutcome, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,9 @@ class RetrievalConfig:
     # 综合相似度 = image_weight * 图像余弦相似度 + (1 - image_weight) * 文本余弦相似度
     image_weight: float = 0.6
     min_similarity: float = 0.0  # 低于该值的样例丢弃，避免无关示范误导
+    # 加载时按 (dataset_name, image_id) 聚合多候选行：
+    # 一张图片一条样例，样例内携带全部候选动作的真实 ΔIoU
+    group_by_image: bool = True
 
 
 # 嵌入函数类型：输入一张图像路径 / 一段文本，输出一维向量。
@@ -93,9 +97,19 @@ class TrajectoryLibrary:
         *,
         config: RetrievalConfig | None = None,
     ) -> "TrajectoryLibrary":
-        """从两轮轨迹文件加载样例（尚未构建嵌入索引）。"""
+        """从轨迹文件加载样例（尚未构建嵌入索引）。
+
+        同时兼容两种线上数据模式：
+        - 旧版两轮轨迹（一行一条完整轨迹，含 text_instruction / feedback / outcome_tag）；
+        - 新版多候选轨迹（一行 = 一张图 × 一个候选动作，instruction 字段），
+          默认按图片聚合成一条样例。
+        """
+        cfg = config or RetrievalConfig()
         rows = load_trajectory_rows(Path(path))
-        return cls([_row_to_example(row) for row in rows], config=config)
+        examples = (
+            _group_rows_by_image(rows) if cfg.group_by_image else [_row_to_example(row) for row in rows]
+        )
+        return cls(examples, config=cfg)
 
     def __len__(self) -> int:
         return len(self.examples)
@@ -199,8 +213,9 @@ def format_icl_examples(
 ) -> str:
     """把检索到的轨迹格式化为系统提示词中的示范样例文本。
 
-    保留丰富细节：指令、类别、错误类型、R1→R2 的 IoU 变化与动作结果，
-    让 Qwen 能看到「相似样本当初是怎么做纠错动作选择的」。
+    保留丰富细节：指令、类别、错误类型、R1 IoU，以及全部候选动作的
+    真实 ΔIoU 结果，让 Qwen 能看到「相似样本当初每个动作各是什么结果、
+    最后该怎么选」。
     """
     blocks: list[str] = []
     for position, item in enumerate(retrieved, start=1):
@@ -208,16 +223,23 @@ def format_icl_examples(
         lines = [f"# 示范样例{position}（综合相似度 {item.similarity:.2f}）"]
         if include_image_reference and ex.image_path:
             lines.append(f"[样例图片: {ex.image_path}]")
-        lines.extend(
-            [
-                f"文本指令：{ex.text_instruction}",
-                f"目标类别：{ex.target_class}",
-                f"当前 mask（R1）IoU：{ex.round1_iou:.2f}，问题类型：{ex.feedback_type}",
-                f"执行的纠错动作：{ex.round2_action}",
-                f"修改后 mask（R2）IoU：{ex.round2_iou:.2f}",
-                f"真实 ΔIoU：{ex.delta_iou:+.2f}（{ex.outcome_tag}）",
-            ]
-        )
+        lines.append(f"文本指令：{ex.text_instruction}")
+        if ex.target_class:
+            lines.append(f"目标类别：{ex.target_class}")
+        r1 = f"当前 mask（R1）IoU：{ex.round1_iou:.2f}"
+        if ex.feedback_type:
+            r1 += f"，问题类型：{ex.feedback_type}"
+        lines.append(r1)
+        if ex.candidates:
+            lines.append("各候选动作的真实结果：")
+            for cand in ex.candidates:
+                tag = _outcome_tag(cand.delta_iou)
+                marker = "  ← 最优选择" if cand.action == ex.round2_action else ""
+                lines.append(f"- {cand.action}：真实 ΔIoU {cand.delta_iou:+.2f}（{tag}）{marker}")
+        else:
+            lines.append(f"执行的纠错动作：{ex.round2_action}")
+            lines.append(f"修改后 mask（R2）IoU：{ex.round2_iou:.2f}")
+            lines.append(f"真实 ΔIoU：{ex.delta_iou:+.2f}（{ex.outcome_tag}）")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -227,19 +249,86 @@ def _row_to_example(row: Mapping[str, object]) -> IclExample:
     round2_step = _as_dict(row.get("round2_step"))
     outcome = _as_dict(row.get("final_outcome"))
     feedback = _as_dict(row.get("feedback"))
+    round1_iou = float(outcome.get("round1_iou", round1_step.get("iou", 0.0)) or 0.0)
+    round2_iou = float(outcome.get("round2_iou", round2_step.get("iou", 0.0)) or 0.0)
+    delta_iou = float(outcome.get("delta_iou", round2_iou - round1_iou) or 0.0)
+    raw_round2 = str(round2_step.get("action_type", ""))
     return IclExample(
         trajectory_id=str(row.get("trajectory_id", "")),
+        image_id=str(row.get("image_id", "")),
         image_path=str(row.get("image_path", "")),
-        text_instruction=str(row.get("text_instruction", "")),
+        text_instruction=str(row.get("text_instruction") or row.get("instruction", "")),
         target_class=str(row.get("target_class", "")),
         feedback_type=str(feedback.get("feedback_type", "")),
-        round1_action=str(round1_step.get("action_type", "")),
-        round2_action=str(round2_step.get("action_type", "")),
-        round1_iou=float(outcome.get("round1_iou", round1_step.get("iou", 0.0)) or 0.0),
-        round2_iou=float(outcome.get("round2_iou", round2_step.get("iou", 0.0)) or 0.0),
-        delta_iou=float(outcome.get("delta_iou", 0.0) or 0.0),
-        outcome_tag=str(outcome.get("outcome_tag", "")),
+        round1_action=str(round1_step.get("action_type") or round1_step.get("prompt_variant", "")),
+        round2_action=map_round2_action_to_family(raw_round2),
+        round1_iou=round1_iou,
+        round2_iou=round2_iou,
+        delta_iou=delta_iou,
+        outcome_tag=str(outcome.get("outcome_tag") or _outcome_tag(delta_iou)),
+        candidates=(
+            CandidateOutcome(
+                action=map_round2_action_to_family(raw_round2),
+                raw_action=raw_round2,
+                delta_iou=delta_iou,
+                round2_iou=round2_iou,
+                candidate_name=str(row.get("candidate_name", "")),
+            ),
+        )
+        if raw_round2
+        else (),
     )
+
+
+def _group_rows_by_image(rows: Iterable[Mapping[str, object]]) -> list[IclExample]:
+    """把同一图片的多候选行聚合成一条样例；每图只算一次嵌入，检索更高效。"""
+    groups: dict[tuple[str, str], list[Mapping[str, object]]] = defaultdict(list)
+    for row in rows:
+        key = str(row.get("image_id") or row.get("trajectory_id", ""))
+        groups[(str(row.get("dataset_name", "")), key)].append(row)
+
+    examples: list[IclExample] = []
+    for (dataset_name, image_id), group in sorted(groups.items()):
+        parsed = [_row_to_example(row) for row in group]
+        base = parsed[0]
+        candidates: dict[str, CandidateOutcome] = {}
+        for ex in parsed:
+            for cand in ex.candidates:
+                # 同一家族动作取结果最好的一次
+                prev = candidates.get(cand.action)
+                if prev is None or cand.delta_iou > prev.delta_iou:
+                    candidates[cand.action] = cand
+        ordered = tuple(sorted(candidates.values(), key=lambda c: c.delta_iou, reverse=True))
+        best = ordered[0] if ordered else None
+        trajectory_id = base.trajectory_id or (
+            f"{dataset_name}::{image_id}" if dataset_name else image_id
+        )
+        examples.append(
+            IclExample(
+                trajectory_id=trajectory_id,
+                image_id=image_id,
+                image_path=base.image_path,
+                text_instruction=base.text_instruction,
+                target_class=base.target_class,
+                feedback_type=base.feedback_type,
+                round1_action=base.round1_action,
+                round2_action=best.action if best else base.round2_action,
+                round1_iou=base.round1_iou,
+                round2_iou=best.round2_iou if best else base.round2_iou,
+                delta_iou=best.delta_iou if best else base.delta_iou,
+                outcome_tag=_outcome_tag(best.delta_iou) if best else base.outcome_tag,
+                candidates=ordered,
+            )
+        )
+    return examples
+
+
+def _outcome_tag(delta_iou: float) -> str:
+    if delta_iou > 1e-6:
+        return "improved"
+    if delta_iou < -1e-6:
+        return "degraded"
+    return "unchanged"
 
 
 def _as_dict(value: object) -> dict[str, object]:
