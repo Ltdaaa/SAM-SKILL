@@ -26,12 +26,10 @@ from instruction_focus_sam.icl_retriever import RetrievalConfig, TrajectoryLibra
 from instruction_focus_sam.local_models import LocalModelRegistry
 from instruction_focus_sam.model_adapters import (
     DinoV3DenseFeatureExtractorConfig,
-    OpenClipImageEncoder,
-    OpenClipImageEncoderConfig,
-    OpenClipTextEncoder,
-    OpenClipTextEncoderConfig,
     SamPredictorConfig,
     TimmDinoV3DenseFeatureExtractor,
+    TransformersClipDualEncoder,
+    TransformersClipDualEncoderConfig,
     build_sam_predictor_executor,
 )
 from instruction_focus_sam.oracle import mask_iou
@@ -54,6 +52,26 @@ from instruction_focus_sam.alignment_training import load_projector_npz
 DEFAULT_KVASIR_ROOT = Path("C:/Users/10084/Desktop/skill-sam-agent/data/kvasir_seg_raw/Kvasir-SEG")
 DEFAULT_ISIC_RAW_ROOT = Path("C:/Users/10084/Desktop/skill-sam-agent/data/isic_full_20260523_raw")
 DEFAULT_VOC_ROOT = Path("C:/Users/10084/Desktop/skill-sam-agent/data/voc_aug500")
+
+
+class _TextEncoderAdapter:
+    """把 CLIP 双塔编码器适配成链路需要的 text_encoder 协议。"""
+
+    def __init__(self, dual: TransformersClipDualEncoder) -> None:
+        self._dual = dual
+
+    def encode(self, instruction: str):
+        return self._dual.encode_text(instruction)
+
+
+class _ImageEncoderAdapter:
+    """把 CLIP 双塔编码器适配成链路需要的 image_encoder 协议。"""
+
+    def __init__(self, dual: TransformersClipDualEncoder) -> None:
+        self._dual = dual
+
+    def encode(self, image):
+        return self._dual.encode_image(image)
 
 
 def _load_dataset_samples(args) -> dict[str, list[SegmentationSample]]:
@@ -196,51 +214,64 @@ def main() -> None:
     parser.add_argument("--kvasir-start-index", type=int, default=0)
     parser.add_argument("--isic-start-index", type=int, default=0)
     parser.add_argument("--voc-start-index", type=int, default=0)
+    parser.add_argument("--clip-model-path", type=str, default=None,
+                        help="transformers 格式 CLIP 本地目录（图像+文本双塔，同空间嵌入）")
+    parser.add_argument("--dinov3-checkpoint", type=str, default=None)
+    parser.add_argument("--sam-checkpoint", type=str, default=None)
     args = parser.parse_args()
 
-    registry = LocalModelRegistry.load(PROJECT_ROOT / "configs" / "local_models.json")
+    # 模型路径：优先命令行参数；缺省时回退 configs/local_models.json 注册表
+    registry = None
+    registry_path = PROJECT_ROOT / "configs" / "local_models.json"
+    if registry_path.exists():
+        registry = LocalModelRegistry.load(registry_path)
+
+    def _registry_path(name: str) -> str:
+        if registry is None:
+            raise FileNotFoundError(
+                f"未提供对应命令行参数且注册表不存在，无法解析模型: {name}"
+            )
+        return str(registry.require(name).resolve(PROJECT_ROOT))
+
     qwen_model_path = (
-        str(args.qwen_model_path)
-        if args.qwen_model_path
-        else str(registry.require("qwen2_5_7b_instruct").resolve(PROJECT_ROOT))
+        str(args.qwen_model_path) if args.qwen_model_path else _registry_path("qwen2_5_7b_instruct")
     )
-    clip_checkpoint = str(registry.require("open_clip_vit_b32_laion2b").resolve(PROJECT_ROOT))
-    # 文本 / 图像编码器共用同一 open_clip 权重，保证嵌入同空间：
-    # 文本嵌入同时服务 focus map、CLIP 对齐分数与检索相似度。
-    text_encoder = OpenClipTextEncoder(
-        OpenClipTextEncoderConfig(
-            pretrained="laion2b_s34b_b79k",
-            checkpoint_path=clip_checkpoint,
-            device=args.device,
-        )
+    clip_model_path = (
+        str(args.clip_model_path) if args.clip_model_path else _registry_path("open_clip_vit_b32_laion2b")
     )
-    image_encoder = OpenClipImageEncoder(
-        OpenClipImageEncoderConfig(
-            pretrained="laion2b_s34b_b79k",
-            checkpoint_path=clip_checkpoint,
-            device=args.device,
-        )
+    dinov3_checkpoint = (
+        str(args.dinov3_checkpoint) if args.dinov3_checkpoint else _registry_path("dinov3_vit_small")
     )
+    sam_checkpoint = str(args.sam_checkpoint) if args.sam_checkpoint else _registry_path("sam_vit_b")
+
+    # CLIP 双塔编码器：图像 / 文本同空间嵌入，
+    # 同时服务 focus map、前置规则对齐分数与检索相似度。
+    dual_encoder = TransformersClipDualEncoder(
+        TransformersClipDualEncoderConfig(model_path=clip_model_path, device=args.device)
+    )
+    text_encoder = _TextEncoderAdapter(dual_encoder)
+    image_encoder = _ImageEncoderAdapter(dual_encoder)
     dense_extractor = TimmDinoV3DenseFeatureExtractor(
         DinoV3DenseFeatureExtractorConfig(
             pretrained=False,
-            checkpoint_path=str(registry.require("dinov3_vit_small").resolve(PROJECT_ROOT)),
+            checkpoint_path=dinov3_checkpoint,
             device=args.device,
             image_size=224,
         )
     )
     sam_executor = build_sam_predictor_executor(
         SamPredictorConfig(
-            checkpoint_path=str(registry.require("sam_vit_b").resolve(PROJECT_ROOT)),
+            checkpoint_path=sam_checkpoint,
             model_type="vit_b",
             device=args.device,
         )
     )
     projector = load_projector_npz(args.projector_path) if args.projector_path else None
 
-    # Qwen 纯推理后端：不加载任何 adapter，不做任何训练
+    # Qwen 纯推理后端：不加载任何 adapter，不做任何训练；
+    # CoT 四步推理需要较长输出，max_new_tokens 调到 512
     backend = LocalTransformersQwenBackend(
-        LocalQwenBackendConfig(model_path=qwen_model_path, device=args.qwen_device)
+        LocalQwenBackendConfig(model_path=qwen_model_path, device=args.qwen_device, max_new_tokens=512)
     )
 
     # 轨迹库 + 检索索引（离线构建阶段可使用 GT-IoU，线上推理只读库）
