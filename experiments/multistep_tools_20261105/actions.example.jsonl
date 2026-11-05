@@ -1,0 +1,8 @@
+{"tool":"locate","arguments":{}}
+{"tool":"segment_box","arguments":{"box_id":"b0000"}}
+{"tool":"update_masks","arguments":{"add":["m0000"]}}
+{"tool":"segment_box_point","arguments":{"box_id":"b0001","positive_points":[[0.6,0.5]],"coordinate_space":"normalized"}}
+{"tool":"update_masks","arguments":{"add":["m0001"]}}
+{"tool":"refine","arguments":{"mask_id":"m0000","negative_points":[[0.2,0.2]],"coordinate_space":"normalized"}}
+{"tool":"update_masks","arguments":{"replace":[{"old_id":"m0000","new_id":"m0002"}]}}
+{"tool":"stop","arguments":{}}

@@ -1,5 +1,8 @@
 # Instruction Focus SAM
 
+当前多步工具研究阶段见 [2026-11-05 架构与工具定义](docs/current_multistep_architecture_20261105.md)。
+该文档区分完整框架设计、当前工具选择诊断和已知局限，不替代下方历史版本说明。
+
 一个独立、轻量、可测试的实验落地项目，用于实现论文思路：
 
 ```text
